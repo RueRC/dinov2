@@ -8,6 +8,7 @@ import logging
 
 import torch
 from torch import nn
+from torch.cuda.amp import autocast
 
 from dinov2.loss import DINOLoss, iBOTPatchLoss, KoLeoLoss
 from dinov2.models import build_model_from_cfg
@@ -129,7 +130,7 @@ class SSLMetaArch(nn.Module):
         else:
             loss.backward()
 
-    def forward_backward(self, images, teacher_temp):
+    def forward_backward(self, images, teacher_temp, accum_iter: int = 1):
         n_global_crops = 2
         assert n_global_crops == 2
         n_local_crops = self.cfg.crops.local_crops_number
@@ -319,6 +320,32 @@ class SSLMetaArch(nn.Module):
                     koleo_loss / loss_scales
                 )  # this is to display the same losses as before but we can remove eventually
 
+        # if do_ibot:
+        #     # compute loss
+        #     ibot_patch_loss = (
+        #         self.ibot_patch_loss.forward_masked(
+        #             student_global_masked_patch_tokens_after_head,
+        #             masked_teacher_ibot_softmaxed_centered,
+        #             student_masks_flat=masks,
+        #             n_masked_patches=n_masked_patches,
+        #             masks_weight=masks_weight,
+        #         )
+        #         * loss_scales
+        #         * ibot_loss_scale
+        #     )
+        #
+        #     # store for display
+        #     loss_dict["ibot_loss"] = ibot_patch_loss / 2
+        #
+        #     # accumulate loss
+        #     loss_accumulator += self.ibot_loss_weight * ibot_patch_loss
+        #
+        # self.backprop_loss(loss_accumulator)
+        #
+        # self.fsdp_synchronize_streams()
+        #
+        # return loss_dict
+
         if do_ibot:
             # compute loss
             ibot_patch_loss = (
@@ -338,6 +365,10 @@ class SSLMetaArch(nn.Module):
 
             # accumulate loss
             loss_accumulator += self.ibot_loss_weight * ibot_patch_loss
+
+        # average loss over accumulation steps
+        if accum_iter > 1:
+            loss_accumulator = loss_accumulator / accum_iter
 
         self.backprop_loss(loss_accumulator)
 

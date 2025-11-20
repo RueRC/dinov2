@@ -35,13 +35,29 @@ class _Split(Enum):
     def get_dirname(self, class_id: Optional[str] = None) -> str:
         return self.value if class_id is None else os.path.join(self.value, class_id)
 
+    # def get_image_relpath(self, actual_index: int, class_id: Optional[str] = None) -> str:
+    #     dirname = self.get_dirname(class_id)
+    #     if self == _Split.TRAIN:
+    #         basename = f"{class_id}_{actual_index}"
+    #     else:  # self in (_Split.VAL, _Split.TEST):
+    #         basename = f"ILSVRC2012_{self.value}_{actual_index:08d}"
+    #     return os.path.join(dirname, basename + ".JPEG")
+
     def get_image_relpath(self, actual_index: int, class_id: Optional[str] = None) -> str:
         dirname = self.get_dirname(class_id)
+
         if self == _Split.TRAIN:
-            basename = f"{class_id}_{actual_index}"
+            # our dataset：
+            # train/<class_id>/
+            # <just_index>.JPG
+            basename = f"{actual_index}"
+            ext = ".jpg"
         else:  # self in (_Split.VAL, _Split.TEST):
             basename = f"ILSVRC2012_{self.value}_{actual_index:08d}"
-        return os.path.join(dirname, basename + ".JPEG")
+            ext = ".JPEG"
+
+        return os.path.join(dirname, basename + ext)
+
 
     def parse_image_relpath(self, image_relpath: str) -> Tuple[str, int]:
         assert self != _Split.TEST
@@ -132,6 +148,18 @@ class ImageNet(ExtendedVisionDataset):
         class_names = self._get_class_names()
         return str(class_names[class_index])
 
+    # def get_image_data(self, index: int) -> bytes:
+    #     entries = self._get_entries()
+    #     actual_index = entries[index]["actual_index"]
+    #
+    #     class_id = self.get_class_id(index)
+    #
+    #     image_relpath = self.split.get_image_relpath(actual_index, class_id)
+    #     image_full_path = os.path.join(self.root, image_relpath)
+    #     with open(image_full_path, mode="rb") as f:
+    #         image_data = f.read()
+    #     return image_data
+
     def get_image_data(self, index: int) -> bytes:
         entries = self._get_entries()
         actual_index = entries[index]["actual_index"]
@@ -140,8 +168,27 @@ class ImageNet(ExtendedVisionDataset):
 
         image_relpath = self.split.get_image_relpath(actual_index, class_id)
         image_full_path = os.path.join(self.root, image_relpath)
-        with open(image_full_path, mode="rb") as f:
-            image_data = f.read()
+
+        try:
+            with open(image_full_path, mode="rb") as f:
+                image_data = f.read()
+        except Exception as e:
+            # 1. logger
+            logger.error(
+                f"[DATA] Failed to read image index={index} path={image_full_path} error={repr(e)}"
+            )
+
+            # 2. txt file
+            try:
+                log_path = os.path.join(self.root, "bad_images_during_train.txt")
+                with open(log_path, "a") as logf:
+                    logf.write(f"{index}\t{image_full_path}\t{repr(e)}\n")
+            except Exception:
+                pass
+
+            # 3. raise
+            raise
+
         return image_data
 
     def get_target(self, index: int) -> Optional[Target]:
@@ -165,7 +212,7 @@ class ImageNet(ExtendedVisionDataset):
 
     def __len__(self) -> int:
         entries = self._get_entries()
-        assert len(entries) == self.split.length
+        # assert len(entries) == self.split.length
         return len(entries)
 
     def _load_labels(self, labels_path: str) -> List[Tuple[str, str]]:

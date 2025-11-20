@@ -9,6 +9,10 @@ from torchvision.datasets import VisionDataset
 
 from .decoders import TargetDecoder, ImageDataDecoder
 
+import logging
+import random
+
+logger = logging.getLogger("dinov2")
 
 class ExtendedVisionDataset(VisionDataset):
     def __init__(self, *args, **kwargs) -> None:
@@ -20,12 +24,47 @@ class ExtendedVisionDataset(VisionDataset):
     def get_target(self, index: int) -> Any:
         raise NotImplementedError
 
+    # def __getitem__(self, index: int) -> Tuple[Any, Any]:
+    #     try:
+    #         image_data = self.get_image_data(index)
+    #         image = ImageDataDecoder(image_data).decode()
+    #     except Exception as e:
+    #         raise RuntimeError(f"can not read image for sample {index}") from e
+    #     target = self.get_target(index)
+    #     target = TargetDecoder(target).decode()
+    #
+    #     if self.transforms is not None:
+    #         image, target = self.transforms(image, target)
+    #
+    #     return image, target
+
     def __getitem__(self, index: int) -> Tuple[Any, Any]:
-        try:
-            image_data = self.get_image_data(index)
-            image = ImageDataDecoder(image_data).decode()
-        except Exception as e:
-            raise RuntimeError(f"can not read image for sample {index}") from e
+
+        max_global_attempts = 10   # max try
+        attempts = 0
+        orig_index = index
+
+        while True:
+            attempts += 1
+            try:
+                image_data = self.get_image_data(index)
+                image = ImageDataDecoder(image_data).decode()
+                break  # 成功就跳出循环
+            except Exception as e:
+                logger.warning(
+                    f"[DATA] Failed to read sample index={index} (orig_index={orig_index}) "
+                    f"attempt={attempts} error={repr(e)}"
+                )
+
+                if attempts >= max_global_attempts:
+                    raise RuntimeError(
+                        f"Too many data loading failures (>= {max_global_attempts}), "
+                        f"last index={index}"
+                    ) from e
+
+                index = (index + 1) % len(self)
+                continue
+
         target = self.get_target(index)
         target = TargetDecoder(target).decode()
 

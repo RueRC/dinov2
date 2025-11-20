@@ -1,3 +1,6 @@
+# CUDA_VISIBLE_DEVICES=0 torchrun   --nproc_per_node=1   dinov2/train/train.py   --config-file=dinov2/configs/train/vitt8.yaml   --output-dir=/media/huge/Game/deeplearning/output
+
+
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 #
 # This source code is licensed under the Apache License, Version 2.0
@@ -10,6 +13,7 @@ import os
 from functools import partial
 
 from fvcore.common.checkpoint import PeriodicCheckpointer
+from fvcore.common.checkpoint import Checkpointer, PeriodicCheckpointer
 import torch
 
 from dinov2.data import SamplerType, make_data_loader, make_dataset
@@ -55,6 +59,13 @@ For python-based LazyConfig, use "path.key=value".
         help="Output directory to save logs and checkpoints",
     )
 
+
+    parser.add_argument(
+        "--local-rank",
+        default=0,
+        type=int,
+        help="local rank for distributed training"
+    )
     return parser
 
 
@@ -147,8 +158,21 @@ def do_train(cfg, model, resume=False):
         last_layer_lr_schedule,
     ) = build_schedulers(cfg)
 
-    # checkpointer
-    checkpointer = FSDPCheckpointer(model, cfg.train.output_dir, optimizer=optimizer, save_to_disk=True)
+    # gradient accumulation steps (set in cfg.optim.accum_iter; default 1)
+    accum_iter = getattr(cfg.optim, "accum_iter", 1)
+    assert accum_iter >= 1
+    logger.info(f"Using gradient accumulation: accum_iter={accum_iter}")
+
+    # # checkpointer distributed
+    # checkpointer = FSDPCheckpointer(model, cfg.train.output_dir, optimizer=optimizer, save_to_disk=True)
+
+    # checkpointer local
+    checkpointer = Checkpointer(
+        model,
+        save_dir=cfg.train.output_dir,
+        optimizer=optimizer,
+    )
+
 
     start_iter = checkpointer.resume_or_load(cfg.MODEL.WEIGHTS, resume=resume).get("iteration", -1) + 1
 
@@ -157,7 +181,7 @@ def do_train(cfg, model, resume=False):
 
     periodic_checkpointer = PeriodicCheckpointer(
         checkpointer,
-        period=3 * OFFICIAL_EPOCH_LENGTH,
+        period=1 * OFFICIAL_EPOCH_LENGTH, # 3 * OFFICIAL_EPOCH_LENGTH
         max_iter=max_iter,
         max_to_keep=3,
     )
@@ -219,6 +243,10 @@ def do_train(cfg, model, resume=False):
     metric_logger = MetricLogger(delimiter="  ", output_file=metrics_file)
     header = "Training"
 
+
+    #  for gradient optimization
+    optimizer.zero_grad(set_to_none=True)
+
     for data in metric_logger.log_every(
         data_loader,
         10,
@@ -226,12 +254,54 @@ def do_train(cfg, model, resume=False):
         max_iter,
         start_iter,
     ):
+        # current_batch_size = data["collated_global_crops"].shape[0] / 2
+        # if iteration > max_iter:
+        #     return
+        #
+        # # apply schedules
+        #
+        # lr = lr_schedule[iteration]
+        # wd = wd_schedule[iteration]
+        # mom = momentum_schedule[iteration]
+        # teacher_temp = teacher_temp_schedule[iteration]
+        # last_layer_lr = last_layer_lr_schedule[iteration]
+        # apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
+        #
+        # # compute losses
+        #
+        # optimizer.zero_grad(set_to_none=True)
+        # loss_dict = model.forward_backward(data, teacher_temp=teacher_temp)
+        #
+        # # clip gradients
+        #
+        # if fp16_scaler is not None:
+        #     if cfg.optim.clip_grad:
+        #         fp16_scaler.unscale_(optimizer)
+        #         for v in model.student.values():
+        #             v.clip_grad_norm_(cfg.optim.clip_grad)
+        #     fp16_scaler.step(optimizer)
+        #     fp16_scaler.update()
+        # else:
+        #     if cfg.optim.clip_grad:
+        #         for v in model.student.values():
+        #             v.clip_grad_norm_(cfg.optim.clip_grad)
+        #     optimizer.step()
+        #
+        # # perform teacher EMA update
+        #
+        # model.update_teacher(mom)
+
+
         current_batch_size = data["collated_global_crops"].shape[0] / 2
         if iteration > max_iter:
             return
 
-        # apply schedules
+        # micro-step index relative to start_iter
+        inner_iter = iteration - start_iter
+        is_accum_start = (inner_iter % accum_iter) == 0
+        is_accum_end = ((inner_iter + 1) % accum_iter) == 0 or (iteration + 1 == max_iter)
 
+        # apply schedules (still indexed by iteration)
         lr = lr_schedule[iteration]
         wd = wd_schedule[iteration]
         mom = momentum_schedule[iteration]
@@ -239,29 +309,35 @@ def do_train(cfg, model, resume=False):
         last_layer_lr = last_layer_lr_schedule[iteration]
         apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
 
-        # compute losses
+        # clear grads at the beginning of an accumulation window
+        if is_accum_start:
+            optimizer.zero_grad(set_to_none=True)
 
-        optimizer.zero_grad(set_to_none=True)
-        loss_dict = model.forward_backward(data, teacher_temp=teacher_temp)
+        # compute losses and do backward; scaling by accum_iter will be done inside model.forward_backward
+        loss_dict = model.forward_backward(
+            data,
+            teacher_temp=teacher_temp,
+            accum_iter=accum_iter,
+        )
 
-        # clip gradients
+        # only step optimizer and update teacher at the end of an accumulation window
+        if is_accum_end:
+            if fp16_scaler is not None:
+                if cfg.optim.clip_grad:
+                    fp16_scaler.unscale_(optimizer)
+                    for v in model.student.values():
+                        v.clip_grad_norm_(cfg.optim.clip_grad)
+                fp16_scaler.step(optimizer)
+                fp16_scaler.update()
+            else:
+                if cfg.optim.clip_grad:
+                    for v in model.student.values():
+                        v.clip_grad_norm_(cfg.optim.clip_grad)
+                optimizer.step()
 
-        if fp16_scaler is not None:
-            if cfg.optim.clip_grad:
-                fp16_scaler.unscale_(optimizer)
-                for v in model.student.values():
-                    v.clip_grad_norm_(cfg.optim.clip_grad)
-            fp16_scaler.step(optimizer)
-            fp16_scaler.update()
-        else:
-            if cfg.optim.clip_grad:
-                for v in model.student.values():
-                    v.clip_grad_norm_(cfg.optim.clip_grad)
-            optimizer.step()
+            # perform teacher EMA update
+            model.update_teacher(mom)
 
-        # perform teacher EMA update
-
-        model.update_teacher(mom)
 
         # logging
 
@@ -301,9 +377,21 @@ def main(args):
     model.prepare_for_distributed_training()
 
     logger.info("Model:\n{}".format(model))
+
+    # distributed
+    # if args.eval_only:
+    #     iteration = (
+    #         FSDPCheckpointer(model, save_dir=cfg.train.output_dir)
+    #         .resume_or_load(cfg.MODEL.WEIGHTS, resume=not args.no_resume)
+    #         .get("iteration", -1)
+    #         + 1
+    #     )
+    #     return do_test(cfg, model, f"manual_{iteration}")
+
+    # local
     if args.eval_only:
         iteration = (
-            FSDPCheckpointer(model, save_dir=cfg.train.output_dir)
+            Checkpointer(model, save_dir=cfg.train.output_dir)
             .resume_or_load(cfg.MODEL.WEIGHTS, resume=not args.no_resume)
             .get("iteration", -1)
             + 1

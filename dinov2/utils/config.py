@@ -18,15 +18,35 @@ from dinov2.configs import dinov2_default_config
 logger = logging.getLogger("dinov2")
 
 
+# def apply_scaling_rules_to_cfg(cfg):  # to fix
+#     if cfg.optim.scaling_rule == "sqrt_wrt_1024":
+#         base_lr = cfg.optim.base_lr
+#         cfg.optim.lr = base_lr
+#         cfg.optim.lr *= math.sqrt(cfg.train.batch_size_per_gpu * distributed.get_global_size() / 1024.0)
+#         logger.info(f"sqrt scaling learning rate; base: {base_lr}, new: {cfg.optim.lr}")
+#     else:
+#         raise NotImplementedError
+#     return cfg
+
 def apply_scaling_rules_to_cfg(cfg):  # to fix
-    if cfg.optim.scaling_rule == "sqrt_wrt_1024":
+    rule = cfg.optim.scaling_rule
+
+    if rule == "sqrt_wrt_1024":
         base_lr = cfg.optim.base_lr
-        cfg.optim.lr = base_lr
-        cfg.optim.lr *= math.sqrt(cfg.train.batch_size_per_gpu * distributed.get_global_size() / 1024.0)
+        # global batch = batch_per_gpu * world_size
+        global_batch = cfg.train.batch_size_per_gpu * distributed.get_global_size()
+        cfg.optim.lr = base_lr * math.sqrt(global_batch / 1024.0)
         logger.info(f"sqrt scaling learning rate; base: {base_lr}, new: {cfg.optim.lr}")
+
+    elif rule == "none":
+        cfg.optim.lr = cfg.optim.base_lr
+        logger.info(f"no scaling; using base_lr directly: {cfg.optim.lr}")
+
     else:
-        raise NotImplementedError
+        raise NotImplementedError(f"Unknown scaling_rule: {rule}")
+
     return cfg
+
 
 
 def write_config(cfg, output_dir, name="config.yaml"):
